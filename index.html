@@ -33,56 +33,114 @@
     import { UploadCloud, CheckCircle, ArrowLeft, Calculator, BarChart3, Edit3, Save, X, Plus, AlertTriangle, TrendingDown, Trash, Info, HardDrive, Camera, Download, FolderOpen, History, ExternalLink, RefreshCw, Ruler, ClipboardCheck, Award, Search } from "https://esm.sh/lucide-react@0.344.0?deps=react@18.2.0";
 
     // =========================================================================
-    // ⚙️ 연동 설정 — API 키를 아래에 입력하세요
+    // ⚙️ 연동 설정
     // =========================================================================
       const GAS_WEB_APP_URL = "https://script.google.com/macros/s/AKfycbzqbSb9pBnjgjiVNuY64eMrIzqHIYtVqoqA0DC8U-hMXUEh2huKsGFMzZMlJLmcWvV0/exec";
-    const apiKey = "AIzaSyDr7CmU4fof2d8L-IbjK8kG5o34ia3Ge6I";
-    const GEMINI_MODEL = apiKey ? "gemini-2.5-flash" : "gemini-2.5-flash-preview-09-2025";
-    // =========================================================================
+    const GEMINI_MODEL = "gemini-2.5-flash";
+
+    // Quote amounts are in KRW. A failed extraction must never win a comparison.
+    const amount = value => {
+      if (typeof value === 'string' && /^-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?$/.test(value.trim()))
+        value = Number(value.replace(/,/g, ''));
+      return Number.isFinite(value) && Math.abs(value) <= Number.MAX_SAFE_INTEGER ? value : null;
+    };
+    const comparable = q => !q._analysisError && Number.isSafeInteger(q.totalSupply) && q.totalSupply > 0 &&
+      Number.isSafeInteger(q.vat) && q.vat >= 0 && Number.isSafeInteger(q.total) && q.total === q.totalSupply + q.vat;
+    const itemSum = items => items.reduce((sum, item) => sum + item.total, 0);
+    const breakdownFromItems = (items, supply) => {
+      const parts = { material: 0, shipping: 0, labor: 0, others: 0 };
+      for (const it of items) {
+        const text = [it.name, it.spec].join(' ');
+        if (/운반|운임|배송|택배|화물|물류/.test(text)) parts.shipping += it.total;
+        else if (/설치|시공|공임|노무|인건|조립/.test(text)) parts.labor += it.total;
+        else parts.material += it.total;
+      }
+      parts.others = supply - parts.material - parts.shipping - parts.labor;
+      return parts;
+    };
+    const normalizeQuote = q => {
+      if (!q || typeof q.name !== 'string' || !q.name.trim() || (q.items != null && !Array.isArray(q.items)))
+        throw new Error('INVALID_QUOTE');
+      const items = (q.items || []).map((item, index) => {
+        const qty = amount(item.qty), unitPrice = amount(item.unitPrice);
+        const total = item.total == null && qty != null && unitPrice != null ? Math.round(qty * unitPrice) : amount(item.total);
+        if (!Number.isSafeInteger(total)) throw new Error('INVALID_ITEM_AMOUNT');
+        return {...item, id:item.id || index + 1, name:String(item.name || ''), spec:String(item.spec || ''),
+          unit:String(item.unit || ''), qty:qty ?? 0, unitPrice:unitPrice ?? 0, total};
+      });
+      const totalSupply = amount(q.totalSupply), vat = amount(q.vat), total = amount(q.total);
+      const keys = ['material', 'shipping', 'labor', 'others'];
+      const parts = keys.map(k => amount(q.breakdown?.[k]));
+      const breakdown = parts.every(Number.isSafeInteger) && parts.reduce((sum,n) => sum + n,0) === totalSupply
+        ? Object.fromEntries(keys.map((key,i) => [key,parts[i]])) : breakdownFromItems(items,totalSupply);
+      return {...q, name:q.name.trim(), summary:String(q.summary || ''), keyFeature:String(q.keyFeature || ''),
+        items, totalSupply, vat, total, breakdown};
+    };
+    const newQuoteId = () => globalThis.crypto?.randomUUID?.() || Date.now().toString(36) + Math.random().toString(36).slice(2);
+    const restoreQuotes = rows => {
+      if (!Array.isArray(rows) || !rows.length) throw new Error('EMPTY_PROJECT');
+      const ids = new Set();
+      return rows.map(row => {
+        const quote = normalizeQuote(row);
+        if (!comparable(quote) && !quote._analysisError) {
+          if (quote.total === 0 && quote.totalSupply === 0 && quote.summary.includes('파일을 읽을 수 없습니다')) quote._analysisError = true;
+          else throw new Error('INVALID_QUOTE_AMOUNT');
+        }
+        if (!quote.id || ids.has(String(quote.id))) quote.id = newQuoteId();
+        ids.add(String(quote.id));
+        return quote;
+      });
+    };
+    const comparison = quotes => {
+      const ranked = quotes.filter(comparable).sort((a,b) => a.total - b.total);
+      return {ranked, sorted:[...ranked, ...quotes.filter(q => !comparable(q))], lowest:ranked[0], highest:ranked.at(-1)};
+    };
+    const bestUnit = quotes => {
+      const rows = quotes.filter(q => comparable(q) && amount(q.unitRecord?.price) > 0);
+      const bases = new Set(rows.map(q => (q.unitRecord.basis || 'm²').replace('㎡','m²')));
+      if (bases.size !== 1) return null;
+      const best = rows.reduce((a,b) => amount(a.unitRecord.price) <= amount(b.unitRecord.price) ? a : b);
+      return {name:best.name, price:amount(best.unitRecord.price), basis:best.unitRecord.basis || 'm²'};
+    };
+    const originalAdjustment = q => comparable(q) ? q.totalSupply - itemSum(q.items) : 0;
+    const calculateEdit = (q, items, adjustment, fixedVat) => {
+      const totalSupply = itemSum(items) + adjustment;
+      const vat = fixedVat ?? Math.round(totalSupply * 0.1);
+      const total = totalSupply + vat;
+      const changed = totalSupply !== q.totalSupply || JSON.stringify(items) !== JSON.stringify(q.items);
+      return {...q, items, totalSupply, vat, total, _analysisError:false,
+        breakdown:changed ? breakdownFromItems(items,totalSupply) : q.breakdown};
+    };
 
     const formatCurrency = (num) => new Intl.NumberFormat('ko-KR').format(Math.round(num || 0));
     const formatMan = (num) => `${Math.round((num || 0) / 10000).toLocaleString('ko-KR')}만`;
 
-    // 429 대응 백오프 (400/403 즉시 실패, 429 → 65초 대기 후 재시도)
     const fetchWithBackoff = async (url, options) => {
-      const MAX_RETRIES = 3;
-      for (let i = 0; i < MAX_RETRIES; i++) {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        let response;
         try {
-          const response = await fetch(url, options);
-          if (response.ok) return response;
-          const errText = await response.text();
-          console.error(`[API Error ${response.status} - 시도 ${i+1}]`, errText);
-          if (response.status === 400 || response.status === 403) {
-            throw new Error(`HTTP Error: ${response.status} - ${errText}`);
-          }
-          if (response.status === 429) {
-            if (i === MAX_RETRIES - 1) throw new Error(`HTTP Error: ${response.status} - ${errText}`);
-            console.warn(`[429] 65초 대기 후 재시도...`);
-            await new Promise(resolve => setTimeout(resolve, 65000));
-            continue;
-          }
-          if (i === MAX_RETRIES - 1) throw new Error(`HTTP Error: ${response.status} - ${errText}`);
+          response = await fetch(url, options);
         } catch (error) {
-          if (i === MAX_RETRIES - 1) throw error;
+          if (attempt === 2) throw error;
         }
-        await new Promise(resolve => setTimeout(resolve, 3000 * (i + 1)));
+        if (response?.ok) return response;
+        if (response && (attempt === 2 || (response.status !== 429 && response.status < 500)))
+          throw new Error('HTTP_' + response.status);
+        await new Promise(resolve => setTimeout(resolve, response?.status === 429 ? 65000 : 3000 * (attempt + 1)));
       }
     };
 
     function App() {
       const [quotes, setQuotes] = useState(() => {
         try {
-          const s = localStorage.getItem('hwarim_quotes');
-          return s ? JSON.parse(s) : [];
-        } catch { return []; }
+          const saved = JSON.parse(localStorage.getItem('hwarim_quotes') || '[]');
+          return saved.length === 0 ? [] : restoreQuotes(saved);
+        } catch { return null; }
       });
-      const [view, setView] = useState(() => {
-        try {
-          const s = localStorage.getItem('hwarim_quotes');
-          const q = s ? JSON.parse(s) : [];
-          return q.length > 0 ? 'dashboard' : 'upload';
-        } catch { return 'upload'; }
-      });
+      const [view, setView] = useState(quotes?.length ? 'dashboard' : 'upload');
+      const [apiKey, setApiKey] = useState('');
+      const pending = useRef(false);
+      const initialQuotes = useRef(quotes);
       const [isAnalyzing, setIsAnalyzing] = useState(false);
       const [analyzeProgress, setAnalyzeProgress] = useState('');
       const [isDragging, setIsDragging] = useState(false);
@@ -115,8 +173,12 @@
       }, []);
 
       useEffect(() => {
+        if (quotes === initialQuotes.current || !quotes) return;
         const slim = quotes.map(({ originalFile, ...rest }) => rest);
-        try { localStorage.setItem('hwarim_quotes', JSON.stringify(slim)); } catch (e) {}
+        try {
+          if (slim.length) localStorage.setItem('hwarim_quotes', JSON.stringify(slim));
+          else localStorage.removeItem('hwarim_quotes');
+        } catch { showToast('브라우저에 변경 내용을 저장하지 못했습니다. 드라이브에 저장해 주세요.'); }
       }, [quotes]);
 
       useEffect(() => {
@@ -153,7 +215,7 @@
       // AI 분석 (Gemini) — breakdown AI 직접 추정 방식
       // ====================================================================
       const analyzeSingleFile = (file) => {
-        return new Promise((resolve) => {
+        return new Promise((resolve, reject) => {
           let mimeType = file.type;
           const fileName = file.name.toLowerCase();
           if (mimeType === 'image/jpg') mimeType = 'image/jpeg';
@@ -165,7 +227,8 @@
             else mimeType = 'application/octet-stream';
           }
           const reader = new FileReader();
-          reader.onerror = () => resolve({
+          reader.onabort = reader.onerror = () => resolve({
+            _analysisError: true,
             name: file.name.replace(/\.[^/.]+$/, '') || "알 수 없는 업체",
             totalSupply: 0, vat: 0, total: 0,
             summary: "파일을 읽을 수 없습니다.", keyFeature: "",
@@ -173,10 +236,11 @@
             breakdown: { material: 0, shipping: 0, labor: 0, others: 0 }
           });
           reader.onload = async () => {
-            const base64Data = reader.result.split(',')[1];
+            const base64Data = typeof reader.result === 'string' && reader.result.split(',')[1];
+            if (!base64Data) return reject(new Error('EMPTY_FILE'));
             const originalFileContext = { name: file.name, type: mimeType, base64: base64Data };
             try {
-              const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${apiKey}`;
+              const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
               const payload = {
                 contents: [{
                   role: "user",
@@ -276,7 +340,7 @@
               };
               const response = await fetchWithBackoff(url, {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey.trim() },
                 body: JSON.stringify(payload)
               });
               const result = await response.json();
@@ -290,48 +354,18 @@
               if (!parsedData.name || parsedData.name.trim() === '' || parsedData.name === '알 수 없음') {
                 parsedData.name = file.name.replace(/\.[^/.]+$/, '');
               }
-              // 총액 보정
-              if (parsedData.total === 0 && parsedData.totalSupply > 0) {
-                parsedData.vat = Math.round(parsedData.totalSupply * 0.1);
-                parsedData.total = parsedData.totalSupply + parsedData.vat;
-              }
-              // items 정규화
-              if (Array.isArray(parsedData.items)) {
-                parsedData.items = parsedData.items.map((it, idx) => ({
-                  id: it.id || idx + 1,
-                  name: it.name || '',
-                  spec: it.spec || '',
-                  unit: it.unit || '',
-                  qty: Number(it.qty) || 0,
-                  unitPrice: Number(it.unitPrice) || 0,
-                  total: (it.total && it.total > 0) ? Number(it.total) : (Number(it.qty) || 0) * (Number(it.unitPrice) || 0)
-                }));
-              }
-              // breakdown fallback (AI가 반환 못한 경우 items로 추정)
-              if (!parsedData.breakdown || (parsedData.breakdown.material === 0 && parsedData.breakdown.shipping === 0 && parsedData.breakdown.labor === 0)) {
-                const bd = { material: 0, shipping: 0, labor: 0, others: 0 };
-                (parsedData.items || []).forEach(it => {
-                  const text = `${it.name || ''} ${it.spec || ''}`.toLowerCase();
-                  const amt = Number(it.total) || 0;
-                  if (/운반|운임|배송|택배|화물|물류/.test(text)) bd.shipping += amt;
-                  else if (/설치|시공|공임|노무|인건|조립/.test(text)) bd.labor += amt;
-                  else bd.material += amt;
-                });
-                parsedData.breakdown = bd;
-              }
-
-              resolve({ ...parsedData, originalFile: originalFileContext });
+              const quote = normalizeQuote(parsedData);
+              if (!comparable(quote)) throw new Error('INVALID_QUOTE_AMOUNT');
+              resolve({ ...quote, originalFile: originalFileContext });
             } catch (err) {
-              console.error("[AI 분석 실패]", file.name, err);
+              const reason = /^(INVALID_ITEM_AMOUNT|INVALID_QUOTE_AMOUNT)$/.test(err.message) ? '추출된 금액이 누락되었거나 합계가 맞지 않습니다.'
+                : /^HTTP_(400|401|403)$/.test(err.message) ? '분석 키와 파일 형식을 확인해 주세요.'
+                : err.message === 'HTTP_429' ? '분석 요청 한도를 초과했습니다.' : '견적서를 분석할 수 없습니다.';
               resolve({
                 name: file.name.replace(/\.[^/.]+$/, '') || "분석 실패",
                 totalSupply: 0, vat: 0, total: 0,
-                summary: `⚠️ AI 분석 실패. API 키 오류 또는 할당량 초과입니다. (${err.message})`,
-                keyFeature: "",
-                items: [],
-                breakdown: { material: 0, shipping: 0, labor: 0, others: 0 },
-                originalFile: originalFileContext,
-                _analysisError: true
+                summary: '⚠️ ' + reason, keyFeature: "", items: [],
+                originalFile: originalFileContext, _analysisError: true
               });
             }
           };
@@ -341,7 +375,13 @@
 
       const processFiles = async (fileList) => {
         const filesArray = Array.from(fileList);
-        if (filesArray.length === 0) return;
+        if (!filesArray.length || pending.current) return;
+        if (filesArray.some(f => !f.size || !(f.type === 'application/pdf' || f.type.startsWith('image/') ||
+          (!f.type && /\.(pdf|jpe?g|png|webp)$/i.test(f.name)))))
+          return showToast('비어 있는 파일이나 PDF·이미지 이외의 파일을 제외한 뒤 다시 선택해 주세요.');
+        if (!apiKey.trim()) return showToast('견적서를 분석하려면 Gemini API 키를 입력해 주세요.');
+        if (!quotes && !confirm('기존 임시 저장 내용을 읽지 못했습니다. 새 견적을 분석하면 임시 저장본이 교체됩니다. 계속할까요?')) return;
+        pending.current = true;
         setIsAnalyzing(true);
         const newQuotes = [];
         let successCount = 0;
@@ -354,13 +394,13 @@
           try {
             const parsedData = await analyzeSingleFile(file);
             let finalName = parsedData.name;
-            const existingNames = [...quotes, ...newQuotes].map(q => q.name);
+            const existingNames = [...(quotes || []), ...newQuotes].map(q => q.name);
             if (existingNames.includes(finalName)) {
               let cnt = 2;
               while (existingNames.includes(`${finalName} (${cnt})`)) cnt++;
               finalName = `${finalName} (${cnt})`;
             }
-            const newQuote = { id: Date.now().toString() + i, ...parsedData, name: finalName };
+            const newQuote = { ...parsedData, id: newQuoteId(), name: finalName };
             newQuotes.push(newQuote);
             if (parsedData._analysisError) failCount++;
             else successCount++;
@@ -369,7 +409,7 @@
           }
         }
         if (newQuotes.length > 0) {
-          setQuotes(prev => [...prev, ...newQuotes]);
+          setQuotes(prev => [...(prev || []), ...newQuotes]);
           setView('dashboard');
           if (failCount > 0) {
             showToast(`✅ ${successCount}개 분석 완료 / ⚠️ ${failCount}개 실패`);
@@ -377,6 +417,8 @@
             showToast(`✅ 총 ${successCount}개의 견적서가 분석되었습니다!`);
           }
         }
+        if (!newQuotes.length) showToast('분석할 수 있는 파일이 없습니다.');
+        pending.current = false;
         setIsAnalyzing(false);
         setAnalyzeProgress('');
         if (fileInputRef.current) fileInputRef.current.value = '';
@@ -398,19 +440,15 @@
 
       // 드라이브 저장
       const handleSave = async () => {
+        if (pending.current) return;
         if (!saveTitle.trim()) return showToast("저장할 프로젝트(폴더) 이름을 입력해주세요.");
         const filesToUpload = quotes.map(q => q.originalFile).filter(Boolean);
-        const hasAnalysis = quotes.length > 0;
-        if (filesToUpload.length === 0 && !hasAnalysis) return showToast("⚠️ 저장할 내용이 없습니다.");
+        const analysisData = quotes.filter(comparable).map(({ originalFile, ...rest }) => rest);
+        if (!filesToUpload.length && !analysisData.length) return showToast("저장할 원본이나 유효한 분석 결과가 없습니다.");
+        pending.current = true;
         setIsLoading(true);
         try {
-          const analysisData = quotes.map(({ originalFile, ...rest }) => rest);
-          const withUnit = analysisData.filter(q => q.unitRecord?.price > 0);
-          let bestUnitPrice = null;
-          if (withUnit.length > 0) {
-            const best = withUnit.reduce((a, b) => a.unitRecord.price < b.unitRecord.price ? a : b);
-            bestUnitPrice = { name: best.name, price: best.unitRecord.price, basis: best.unitRecord.basis };
-          }
+          const bestUnitPrice = bestUnit(analysisData);
           const response = await fetch(GAS_WEB_APP_URL, {
             method: 'POST',
             headers: { 'Content-Type': 'text/plain;charset=utf-8' },
@@ -419,13 +457,13 @@
           let result;
           try { result = await response.json(); }
           catch { setDriveErrorModal(true); setIsSaveModal(false); return; }
-          if (result && result.success) {
+          if (response.ok && result && result.success) {
             setIsSaveModal(false); setSaveTitle('');
-            showToast(filesToUpload.length > 0 ? `✅ 원본 ${filesToUpload.length}개 + 분석결과 저장 완료!` : `✅ 분석결과 저장 완료!`);
+            showToast(`저장 완료 · 원본 ${filesToUpload.length}개 · 분석 ${analysisData.length}건`);
             loadSavedList(true);
           } else { setDriveErrorModal(true); setIsSaveModal(false); }
         } catch { setDriveErrorModal(true); setIsSaveModal(false); }
-        finally { setIsLoading(false); }
+        finally { pending.current = false; setIsLoading(false); }
       };
 
       const handleUpdateQuote = (updatedQuote) => {
@@ -439,7 +477,6 @@
         setQuotes(newQuotes);
         showToast("비교 대상에서 제외되었습니다.");
         if (newQuotes.length === 0) {
-          localStorage.removeItem('hwarim_quotes');
           setLoadedFolderName('');
           setView('upload');
         }
@@ -462,8 +499,10 @@
             body: JSON.stringify({ action: "listSaves" })
           });
           const result = await response.json();
-          if (result && result.success) {
-            setSavedList(result.items || []);
+          if (response.ok && result && result.success) {
+            if (!Array.isArray(result.items) || result.items.some(item => !item || typeof item.name !== 'string'))
+              throw new Error('INVALID_SAVED_LIST');
+            setSavedList(result.items);
             if (!silent) setView('history');
           } else if (!silent) setDriveErrorModal(true);
         } catch { if (!silent) setDriveErrorModal(true); }
@@ -471,6 +510,9 @@
       };
 
       const loadSavedProject = async (folderId, folderName) => {
+        if (pending.current) return;
+        if ((!quotes || quotes.length) && !confirm('불러오면 현재 견적과 임시 저장본이 교체됩니다. 계속할까요?')) return;
+        pending.current = true;
         setIsLoading(true);
         try {
           const response = await fetch(GAS_WEB_APP_URL, {
@@ -479,15 +521,17 @@
             body: JSON.stringify({ action: "loadSave", folderId })
           });
           const result = await response.json();
-          if (result && result.success && Array.isArray(result.analysisData)) {
-            const restored = result.analysisData.map((q, i) => ({ ...q, id: q.id || (Date.now().toString() + i) }));
+          if (response.ok && result && result.success && Array.isArray(result.analysisData)) {
+            let restored;
+            try { restored = restoreQuotes(result.analysisData); }
+            catch { return showToast('저장 데이터가 비어 있거나 금액을 확인할 수 없습니다. 기존 견적을 유지합니다.'); }
             setQuotes(restored);
             setLoadedFolderName(result.folderName || folderName || '');
             setView('dashboard');
             showToast(`✅ "${result.folderName}" 불러오기 완료 (${restored.length}개 견적)`);
           } else showToast(`❌ 불러오기 실패: ${result.error || "알 수 없는 오류"}`);
         } catch { showToast("❌ 서버 통신 오류"); }
-        finally { setIsLoading(false); }
+        finally { pending.current = false; setIsLoading(false); }
       };
 
       const deleteSavedProject = async (folderId, folderName) => {
@@ -500,11 +544,20 @@
             body: JSON.stringify({ action: "deleteSave", folderId })
           });
           const result = await response.json();
-          if (result && result.success) { setSavedList(prev => prev.filter(item => item.id !== folderId)); showToast(`✅ ${result.message}`); }
+          if (response.ok && result && result.success) { setSavedList(prev => prev.filter(item => item.id !== folderId)); showToast(`✅ ${result.message}`); }
           else showToast(`❌ 삭제 실패: ${result.error || "알 수 없는 오류"}`);
         } catch { showToast("❌ 서버 통신 오류"); }
         finally { setIsLoadingList(false); }
       };
+
+      const keyInput = (
+        <label className="block w-full max-w-4xl mb-4 text-sm text-slate-600">
+          <span className="font-bold">Gemini API 키</span> · 분석용으로 이 화면에서만 사용하며 새로고침하면 지워집니다.
+          <input type="password" autoComplete="off" placeholder="분석할 때만 입력하세요" value={apiKey}
+            onChange={e => setApiKey(e.target.value)} disabled={isAnalyzing}
+            className="block w-full mt-2 px-4 py-2 border border-slate-300 rounded-lg bg-white"/>
+        </label>
+      );
 
       const filteredSavedList = savedList.filter(item => item.name.toLowerCase().includes(searchTerm.toLowerCase()));
 
@@ -518,18 +571,20 @@
               <div className="inline-flex items-center justify-center p-4 bg-blue-600 text-white rounded-2xl shadow-xl shadow-blue-600/20 mb-6">
                 <Calculator size={36} strokeWidth={2.5} />
               </div>
-              <h1 className="text-4xl md:text-5xl font-extrabold tracking-tight mb-4 text-slate-900">화림건설 AI 견적 분析기</h1>
-              <p className="text-lg text-slate-500 font-medium">분析할 견적서를 올리고, 원본 파일을 구글 드라이브에 바로 백업하세요.</p>
+              <h1 className="text-4xl md:text-5xl font-extrabold tracking-tight mb-4 text-slate-900">화림건설 AI 견적 분석기</h1>
+              <p className="text-lg text-slate-500 font-medium">분석할 견적서를 올리고, 원본 파일을 구글 드라이브에 바로 백업하세요.</p>
             </div>
+            {!quotes && <p role="alert">기존 임시 저장본을 읽지 못했습니다. 원래 데이터는 유지됩니다.</p>}
+            {keyInput}
             <div className="w-full max-w-4xl glass-effect bg-white/80 rounded-[2rem] shadow-2xl p-8 md:p-14 mb-8 border border-white">
               <label
                 className={`group relative flex flex-col items-center justify-center w-full h-80 border-2 border-dashed rounded-3xl transition-all cursor-pointer overflow-hidden ${isDragging ? 'border-blue-500 bg-blue-100 scale-[1.02]' : 'border-blue-200 bg-blue-50/30 hover:bg-blue-50/80 hover:border-blue-400'}`}
                 onDragOver={onDragOver} onDragLeave={onDragLeave} onDrop={onDrop}>
-                <input type="file" className="hidden" multiple onChange={handleFileChange} accept=".pdf,image/*" disabled={isAnalyzing} ref={fileInputRef} />
+                <input type="file" className="hidden" multiple onChange={handleFileChange} accept=".pdf,image/*" disabled={isAnalyzing || isLoading} ref={fileInputRef} />
                 {isAnalyzing ? (
                   <div className="flex flex-col items-center z-10">
                     <div className="loader-ring mb-6"></div>
-                    <p className="text-2xl font-bold text-blue-700 mb-2">AI가 문서를 정밀 分析 중입니다...</p>
+                    <p className="text-2xl font-bold text-blue-700 mb-2">AI가 문서를 정밀 분석 중입니다...</p>
                     <p className="text-slate-600 font-bold bg-white/50 px-4 py-1.5 rounded-full">{analyzeProgress}</p>
                   </div>
                 ) : (
@@ -548,14 +603,14 @@
             <div className="w-full max-w-4xl bg-blue-50/50 rounded-3xl border border-blue-100 p-8 text-center shadow-sm mb-8">
               <div className="flex justify-center mb-4 text-blue-500"><HardDrive size={40} /></div>
               <h3 className="text-xl font-bold text-blue-900 mb-2">구글 드라이브 원본 다이렉트 업로드 지원</h3>
-              <p className="text-blue-700 font-medium">분析이 끝난 후 <b>'드라이브 저장'</b> 버튼을 누르면, 원본 견적서(PDF, 이미지)와 AI 분析결과가 구글 드라이브 <b>'화림건설 견적分析기'</b> 폴더에 안전하게 업로드됩니다.</p>
+              <p className="text-blue-700 font-medium">분석이 끝난 후 <b>'드라이브 저장'</b> 버튼을 누르면, 원본 견적서(PDF, 이미지)와 AI 분석결과가 구글 드라이브 <b>'화림건설 견적분석기'</b> 폴더에 안전하게 업로드됩니다.</p>
             </div>
             {savedList.length > 0 && (
               <div className="w-full max-w-4xl">
                 <div className="bg-white rounded-3xl shadow-sm border border-slate-200 overflow-hidden">
                   <div className="px-6 md:px-8 py-5 border-b border-slate-100 flex flex-col md:flex-row md:items-center justify-between bg-slate-50/50 gap-4">
                     <div>
-                      <h3 className="text-xl font-bold text-slate-800 flex items-center gap-2"><History className="text-blue-600" size={22}/> 저장된 분析 내역</h3>
+                      <h3 className="text-xl font-bold text-slate-800 flex items-center gap-2"><History className="text-blue-600" size={22}/> 저장된 분석 내역</h3>
                       <p className="text-sm text-slate-500 font-medium mt-1">총 <b className="text-blue-600">{savedList.length}</b>개 · '불러오기'를 누르면 대시보드로 복원됩니다</p>
                     </div>
                     <div className="flex gap-2 w-full md:w-auto">
@@ -579,7 +634,7 @@
                               <span>📅 {new Date(item.createdAt).toLocaleString('ko-KR', {dateStyle:'medium', timeStyle:'short'})}</span>
                               <span>📄 원본 {item.fileCount}개</span>
                               <span>📊 견적 {item.quoteCount}개</span>
-                              {item.lowestName && item.lowestTotal !== null && (
+                              {item.lowestName && amount(item.lowestTotal) > 0 && (
                                 <span className="text-emerald-600 font-bold">💰 {item.lowestName} (₩{formatCurrency(item.lowestTotal)})</span>
                               )}
                               {item.bestUnitPrice && item.bestUnitPrice.price > 0 && (
@@ -590,7 +645,7 @@
                             </div>
                           </div>
                           <div className="flex gap-1.5 flex-shrink-0">
-                            <button onClick={() => loadSavedProject(item.id, item.name)} disabled={!item.hasAnalysis || isLoading}
+                            <button onClick={() => loadSavedProject(item.id, item.name)} disabled={!item.hasAnalysis || isLoading || isAnalyzing}
                               className="px-3 md:px-4 py-2 bg-blue-600 text-white text-sm rounded-lg font-bold hover:bg-blue-700 transition-colors shadow-sm disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap flex items-center gap-1">
                               <FolderOpen size={14}/> <span className="hidden md:inline">불러오기</span>
                             </button>
@@ -635,18 +690,16 @@
       // VIEW 2: 대시보드
       // ==========================================
       if (view === 'dashboard') {
-        const sortedQuotes = [...quotes].sort((a, b) => a.total - b.total);
-        const lowestQuote = sortedQuotes[0];
-        const highestQuote = sortedQuotes[sortedQuotes.length - 1];
+        const { ranked, sorted: sortedQuotes, lowest: lowestQuote, highest: highestQuote } = comparison(quotes);
 
         // ★ AI breakdown 기반 차트 데이터 (3.2 방식)
-        const chartData = quotes.map(q => {
+        const chartData = ranked.map(q => {
           const bd = q.breakdown;
           return {
             name: q.name,
             자재비:   bd ? (bd.material || 0) : 0,
             운반시공: bd ? ((bd.shipping || 0) + (bd.labor || 0)) : 0,
-            기타:     bd ? Math.max(0, bd.others || 0) : 0,
+            기타:     bd ? (bd.others || 0) : 0,
             부가세:   q.vat || 0,
             total:    q.total,
           };
@@ -654,7 +707,7 @@
 
         const detectSpecMixing = () => {
           const units = new Set();
-          quotes.forEach(q => {
+          ranked.forEach(q => {
             (q.items || []).forEach(it => {
               const spec = (it.spec || '').toString();
               if (/\d+\s*\*\s*\d+/.test(spec)) {
@@ -675,13 +728,13 @@
               {/* 상단 컨트롤 바 */}
               <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 bg-white p-6 rounded-2xl shadow-sm border border-slate-200">
                 <div className="flex items-center gap-4">
-                  <button onClick={() => { setQuotes([]); localStorage.removeItem('hwarim_quotes'); setLoadedFolderName(''); setView('upload'); }}
+                  <button disabled={isAnalyzing} onClick={() => { if (!confirm('현재 비교 내역과 임시 저장본을 지우고 업로드 화면으로 돌아갈까요?')) return; setQuotes([]); setLoadedFolderName(''); setView('upload'); }}
                     className="p-3 bg-slate-100 rounded-xl hover:bg-slate-200 transition-colors text-slate-600" title="초기화 후 업로드 화면으로">
                     <ArrowLeft size={20} />
                   </button>
                   <div>
                     <h1 className="text-2xl font-bold flex items-center gap-2 flex-wrap">
-                      <BarChart3 className="text-blue-600" /> AI 비교 分析 리포트
+                      <BarChart3 className="text-blue-600" /> AI 비교 분석 리포트
                       {loadedFolderName && (
                         <span className="text-xs bg-blue-100 text-blue-700 px-2.5 py-1 rounded-md font-bold">📂 {loadedFolderName}</span>
                       )}
@@ -690,7 +743,7 @@
                   </div>
                 </div>
                 <div className="flex flex-wrap gap-3 w-full md:w-auto">
-                  <button onClick={() => loadSavedList(false)} disabled={isLoadingList}
+                  <button onClick={() => loadSavedList(false)} disabled={isLoadingList || isAnalyzing || isLoading}
                     className="flex-1 md:flex-none flex items-center justify-center gap-2 px-5 py-3 bg-white border border-slate-200 text-slate-700 rounded-xl font-bold hover:bg-slate-50 transition-colors shadow-sm disabled:opacity-60">
                     <History size={18}/> 저장 목록
                   </button>
@@ -698,7 +751,7 @@
                     <Plus size={18} /> 추가 비교
                     <input type="file" multiple className="hidden" onChange={handleFileChange} accept=".pdf,image/*" disabled={isAnalyzing} />
                   </label>
-                  <button onClick={() => setIsSaveModal(true)}
+                  <button disabled={isAnalyzing} onClick={() => setIsSaveModal(true)}
                     className="flex-1 md:flex-none flex items-center justify-center gap-2 px-5 py-3 bg-slate-900 text-white rounded-xl font-bold hover:bg-slate-800 transition-colors shadow-md">
                     <Save size={18}/> 드라이브 저장
                   </button>
@@ -709,6 +762,7 @@
                 </div>
               </div>
 
+              {keyInput}
               {isAnalyzing && (
                 <div className="bg-blue-600 text-white p-4 rounded-xl flex items-center justify-center gap-3 font-bold animate-pulse shadow-lg">
                   <div className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin"></div>
@@ -718,24 +772,27 @@
 
               {/* 캡처 대상 영역 */}
               <div ref={reportRef} className="space-y-6 bg-slate-50 p-2 rounded-2xl">
+                {ranked.length < quotes.length && <p role="alert" className="p-4 bg-amber-50 rounded-xl text-amber-900">
+                  분석에 실패하거나 금액을 확인하지 못한 {quotes.length - ranked.length}건은 금액 비교와 분석 결과 저장에서 제외했습니다. 아래 표에서 원본을 확인해 주세요.
+                </p>}
                 {/* KPI 카드 */}
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                   <div className="bg-white rounded-2xl shadow-sm border-l-4 border-emerald-500 p-6">
                     <p className="text-slate-500 text-sm font-bold mb-2 flex items-center gap-1.5"><CheckCircle size={16} className="text-emerald-500"/> 최저가 제안 업체</p>
                     <h3 className="text-2xl font-extrabold text-slate-900 mb-1">{lowestQuote?.name || '-'}</h3>
-                    <p className="text-emerald-600 text-xl font-bold">₩ {formatCurrency(lowestQuote?.total)} <span className="text-xs text-slate-400">(VAT포함)</span></p>
+                    <p className="text-emerald-600 text-xl font-bold">{lowestQuote ? `₩ ${formatCurrency(lowestQuote.total)}` : "비교 대상 없음"} <span className="text-xs text-slate-400">(VAT포함)</span></p>
                   </div>
                   <div className="bg-white rounded-2xl shadow-sm border-l-4 border-rose-500 p-6">
                     <p className="text-slate-500 text-sm font-bold mb-2 flex items-center gap-1.5"><AlertTriangle size={16} className="text-rose-500"/> 최고가 제안 업체</p>
                     <h3 className="text-2xl font-extrabold text-slate-900 mb-1">{highestQuote?.name || '-'}</h3>
-                    <p className="text-rose-500 text-xl font-bold">₩ {formatCurrency(highestQuote?.total)} <span className="text-xs text-slate-400">(VAT포함)</span></p>
+                    <p className="text-rose-500 text-xl font-bold">{highestQuote ? `₩ ${formatCurrency(highestQuote.total)}` : "비교 대상 없음"} <span className="text-xs text-slate-400">(VAT포함)</span></p>
                   </div>
                   <div className="bg-white rounded-2xl shadow-sm border-l-4 border-blue-500 p-6">
                     <p className="text-slate-500 text-sm font-bold mb-2 flex items-center gap-1.5"><TrendingDown size={16} className="text-blue-500"/> 예상 절감액 (최고가 대비)</p>
                     <h3 className="text-3xl font-extrabold text-blue-600 mt-2">
-                      {quotes.length > 1 ? `₩ ${formatCurrency(highestQuote?.total - lowestQuote?.total)}` : '비교 대상 부족'}
+                      {ranked.length > 1 ? `₩ ${formatCurrency(highestQuote?.total - lowestQuote?.total)}` : '비교 대상 부족'}
                     </h3>
-                    <p className="text-slate-400 text-xs mt-1">{quotes.length > 1 ? '최저가 선택 시 절감 가능 비용' : '2개 이상의 견적서를 업로드해주세요'}</p>
+                    <p className="text-slate-400 text-xs mt-1">{ranked.length > 1 ? '최저가 선택 시 절감 가능 비용' : '2개 이상의 견적서를 업로드해주세요'}</p>
                   </div>
                 </div>
 
@@ -743,7 +800,7 @@
                 <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6 md:p-8">
                   <h3 className="text-2xl font-bold text-slate-800 mb-2">📊 업체별 견적 구성 비교</h3>
                   <p className="text-xs text-slate-400 font-medium mb-4">※ 비용 구성은 AI가 견적서 전체 맥락으로 추정한 값입니다.</p>
-                  {quotes.length > 0 ? (
+                  {ranked.length > 0 ? (
                     <div className="h-[450px] w-full mt-2">
                       <ResponsiveContainer width="100%" height="100%">
                         <BarChart data={chartData} margin={{top: 30, right: 30, left: 20, bottom: 20}}>
@@ -774,24 +831,24 @@
                     </div>
                   ) : (
                     <div className="bg-blue-50/50 border border-blue-100 p-8 rounded-2xl text-center h-60 flex flex-col items-center justify-center mt-4">
-                      <p className="text-blue-800 font-bold">分析된 견적서가 없습니다.</p>
+                      <p className="text-blue-800 font-bold">분석된 견적서가 없습니다.</p>
                     </div>
                   )}
                 </div>
 
-                {/* AI 분析 리포트 */}
+                {/* AI 분석 리포트 */}
                 <div className="bg-slate-800 rounded-2xl shadow-sm p-6 md:p-8 text-white">
-                  <h3 className="text-lg font-bold mb-5 flex items-center gap-2 text-blue-300"><Info size={20} /> AI 分析 리포트</h3>
+                  <h3 className="text-lg font-bold mb-5 flex items-center gap-2 text-blue-300"><Info size={20} /> AI 분석 리포트</h3>
                   <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                     <div className="bg-slate-700/50 rounded-xl p-5 border border-slate-700">
                       <div className="flex items-center gap-2 mb-3">
                         <div className="p-2 bg-emerald-500/20 rounded-lg"><Award size={18} className="text-emerald-400"/></div>
-                        <h4 className="font-bold text-white">단가 우위</h4>
+                        <h4 className="font-bold text-white">총액 비교</h4>
                       </div>
-                      {quotes.length > 1 ? (
+                      {ranked.length > 1 ? (
                         <p className="text-sm text-slate-300 leading-relaxed">
                           <strong className="text-emerald-400">{lowestQuote?.name}</strong>이(가) 총액 기준{' '}
-                          <strong className="text-white">{formatCurrency(lowestQuote?.total)}원</strong>으로 가장 경쟁력 있는 단가를 제시했습니다.
+                          <strong className="text-white">{formatCurrency(lowestQuote?.total)}원</strong>으로 가장 낮습니다.
                         </p>
                       ) : (
                         <p className="text-sm text-slate-400">비교하려면 2개 이상의 견적서가 필요합니다.</p>
@@ -805,7 +862,7 @@
                       {specMixing ? (
                         <p className="text-sm text-slate-300 leading-relaxed">단위 혼용 감지: <strong className="text-amber-400">{specMixing}</strong>. 실측치 동일 여부를 반드시 확인하세요.</p>
                       ) : (
-                        <p className="text-sm text-slate-300 leading-relaxed">주요 품목의 규격이 {quotes.length > 1 ? '일관적으로' : ''} 기재되어 있습니다. 세부 품목별 비교는 아래 리스트를 확인하세요.</p>
+                        <p className="text-sm text-slate-300 leading-relaxed">동일한 규격과 수량을 기준으로 견적을 비교해 주세요.</p>
                       )}
                     </div>
                     <div className="bg-slate-700/50 rounded-xl p-5 border border-slate-700">
@@ -814,13 +871,13 @@
                         <h4 className="font-bold text-white">현장 체크리스트</h4>
                       </div>
                       <ul className="space-y-2 text-sm text-slate-300">
-                        {quotes.filter(q => q.summary && !q.summary.startsWith('⚠️')).slice(0, 3).map(q => (
+                        {ranked.filter(q => q.summary && !q.summary.startsWith('⚠️')).slice(0, 3).map(q => (
                           <li key={q.id} className="flex gap-2">
                             <span className="text-blue-400 flex-shrink-0">•</span>
                             <span><strong className="text-blue-200">{q.name}:</strong> {q.summary}</span>
                           </li>
                         ))}
-                        {quotes.every(q => !q.summary || q.summary.startsWith('⚠️')) && (
+                        {ranked.every(q => !q.summary || q.summary.startsWith('⚠️')) && (
                           <li className="text-slate-400">특이사항이 기재된 견적서가 없습니다.</li>
                         )}
                       </ul>
@@ -847,10 +904,10 @@
                       <tbody className="divide-y divide-slate-100">
                         {sortedQuotes.map(quote => {
                           const bd = quote.breakdown;
-                          const isLowest = quote.id === lowestQuote?.id && quotes.length > 1;
+                          const isLowest = quote.id === lowestQuote?.id && ranked.length > 1;
                           const matAmt  = bd ? (bd.material || 0) : 0;
                           const shpAmt  = bd ? ((bd.shipping || 0) + (bd.labor || 0)) : 0;
-                          const othAmt  = bd ? Math.max(0, bd.others || 0) : 0;
+                          const othAmt  = bd ? (bd.others || 0) : 0;
                           return (
                             <tr key={quote.id} className="hover:bg-slate-50/80 transition-colors">
                               <td className="px-6 py-5">
@@ -862,15 +919,15 @@
                                 <div className="flex flex-wrap gap-1.5 mt-2">
                                   {matAmt > 0 && <span className="inline-flex items-center gap-1 bg-blue-50 text-blue-700 text-xs font-bold px-2 py-0.5 rounded">자재 {formatMan(matAmt)}</span>}
                                   {shpAmt > 0 && <span className="inline-flex items-center gap-1 bg-emerald-50 text-emerald-700 text-xs font-bold px-2 py-0.5 rounded">운반/시공 {formatMan(shpAmt)}</span>}
-                                  {othAmt > 0 && <span className="inline-flex items-center gap-1 bg-orange-50 text-orange-700 text-xs font-bold px-2 py-0.5 rounded">기타 {formatMan(othAmt)}</span>}
+                                  {othAmt !== 0 && <span className="inline-flex items-center gap-1 bg-orange-50 text-orange-700 text-xs font-bold px-2 py-0.5 rounded">기타 {formatMan(othAmt)}</span>}
                                   <span className="text-xs text-slate-400 font-medium">항목 {quote.items?.length || 0}개</span>
                                 </div>
                               </td>
                               <td className="px-6 py-5 text-right">
-                                <p className="text-base font-bold text-slate-700">₩ {formatCurrency(quote.totalSupply)}</p>
+                                <p className="text-base font-bold text-slate-700">{comparable(quote) ? `₩ ${formatCurrency(quote.totalSupply)}` : "확인 필요"}</p>
                               </td>
                               <td className="px-6 py-5 text-right">
-                                <p className={`text-xl font-black ${isLowest ? 'text-emerald-600' : 'text-slate-900'}`}>₩ {formatCurrency(quote.total)}</p>
+                                <p className={`text-xl font-black ${isLowest ? 'text-emerald-600' : 'text-slate-900'}`}>{comparable(quote) ? `₩ ${formatCurrency(quote.total)}` : "비교 제외"}</p>
                               </td>
                               {/* 주요특징 + 이미지 버튼 + 최저단가 기록 */}
                               <td className="px-6 py-5">
@@ -905,11 +962,11 @@
                               {/* 관리 버튼 */}
                               <td className="px-6 py-5">
                                 <div className="flex gap-1.5 justify-center">
-                                  <button onClick={() => { setSelectedCompanyId(quote.id); setView('calculator'); }}
+                                  <button disabled={isAnalyzing} onClick={() => { setSelectedCompanyId(quote.id); setView('calculator'); }}
                                     className="p-2 text-blue-600 hover:bg-blue-50 rounded-lg transition-colors" title="상세 내용 확인 및 수정">
                                     <Edit3 size={18}/>
                                   </button>
-                                  <button onClick={() => handleDeleteQuote(quote.id)}
+                                  <button disabled={isAnalyzing} onClick={() => handleDeleteQuote(quote.id)}
                                     className="p-2 text-slate-400 hover:text-rose-500 hover:bg-rose-50 rounded-lg transition-colors" title="비교에서 제외">
                                     <Trash size={18}/>
                                   </button>
@@ -930,7 +987,7 @@
               <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4 z-[100] animate-fade-in">
                 <div className="bg-white rounded-3xl p-8 w-full max-w-md shadow-2xl border border-slate-100">
                   <h3 className="text-2xl font-bold text-slate-900 flex items-center gap-2 mb-4"><HardDrive className="text-blue-600"/> 원본 파일 드라이브 업로드</h3>
-                  <p className="text-sm text-slate-500 mb-2 font-medium">분析 원본 파일과 AI 分析결과가 <b>구글 드라이브 → 화림건설 견적分析기</b> 폴더에 저장됩니다.</p>
+                  <p className="text-sm text-slate-500 mb-2 font-medium">원본 {quotes.filter(q => q.originalFile).length}개와 유효한 분석 결과 {ranked.length}건을 저장합니다.</p>
                   <label className="block text-sm font-bold text-slate-700 mb-2">생성할 폴더 이름</label>
                   <input type="text" value={saveTitle} onChange={e => setSaveTitle(e.target.value)}
                     placeholder="예: 2026년 OO현장 자재 단가 비교"
@@ -1021,11 +1078,11 @@
             <div className="max-w-5xl mx-auto space-y-6">
               <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 bg-white p-6 rounded-2xl shadow-sm border border-slate-200">
                 <div className="flex items-center gap-4">
-                  <button onClick={() => setView(quotes.length > 0 ? 'dashboard' : 'upload')}
+                  <button disabled={isLoading} onClick={() => setView(quotes?.length > 0 ? 'dashboard' : 'upload')}
                     className="p-3 bg-slate-100 rounded-xl hover:bg-slate-200 transition-colors text-slate-600" title="뒤로가기">
                     <ArrowLeft size={20} />
                   </button>
-                  <h1 className="text-2xl font-bold flex items-center gap-2"><History className="text-blue-600" /> 저장된 分析 목록</h1>
+                  <h1 className="text-2xl font-bold flex items-center gap-2"><History className="text-blue-600" /> 저장된 분석 목록</h1>
                 </div>
                 <div className="flex gap-2 w-full md:w-auto">
                   <div className="relative flex-1 md:w-64">
@@ -1033,7 +1090,7 @@
                     <input type="text" placeholder="프로젝트 검색..." value={searchTerm} onChange={(e) => setSearchTerm(e.target.value)}
                       className="w-full pl-9 pr-3 py-2 bg-slate-50 border border-slate-200 rounded-xl outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition-all text-sm font-medium"/>
                   </div>
-                  <button onClick={() => loadSavedList(false)} disabled={isLoadingList}
+                  <button onClick={() => loadSavedList(false)} disabled={isLoadingList || isAnalyzing || isLoading}
                     className="flex items-center gap-2 px-4 py-2 bg-slate-100 text-slate-700 rounded-xl font-bold hover:bg-slate-200 transition-colors disabled:opacity-60 shrink-0">
                     <RefreshCw size={16} className={isLoadingList ? "animate-spin" : ""}/>
                   </button>
@@ -1047,7 +1104,7 @@
               ) : savedList.length === 0 ? (
                 <div className="bg-white p-12 rounded-2xl shadow-sm border border-slate-200 text-center">
                   <FolderOpen size={48} className="mx-auto text-slate-300 mb-4"/>
-                  <p className="text-lg font-bold text-slate-600 mb-1">아직 저장된 분析이 없습니다</p>
+                  <p className="text-lg font-bold text-slate-600 mb-1">아직 저장된 분석이 없습니다</p>
                 </div>
               ) : filteredSavedList.length === 0 ? (
                 <div className="bg-white p-12 rounded-2xl shadow-sm border border-slate-200 text-center">
@@ -1065,7 +1122,7 @@
                             <span>📅 {new Date(item.createdAt).toLocaleString('ko-KR', {dateStyle:'medium', timeStyle:'short'})}</span>
                             <span>📄 원본 {item.fileCount}개</span>
                             <span>📊 견적 {item.quoteCount}개</span>
-                            {item.lowestName && item.lowestTotal !== null && (
+                            {item.lowestName && amount(item.lowestTotal) > 0 && (
                               <span className="text-emerald-600 font-bold">💰 {item.lowestName} (₩{formatCurrency(item.lowestTotal)})</span>
                             )}
                             {item.bestUnitPrice && item.bestUnitPrice.price > 0 && (
@@ -1076,7 +1133,7 @@
                           </div>
                         </div>
                         <div className="flex gap-2 flex-shrink-0 flex-wrap">
-                          <button onClick={() => loadSavedProject(item.id, item.name)} disabled={!item.hasAnalysis || isLoading}
+                          <button onClick={() => loadSavedProject(item.id, item.name)} disabled={!item.hasAnalysis || isLoading || isAnalyzing}
                             className="flex items-center gap-1.5 px-4 py-2.5 bg-blue-600 text-white rounded-xl font-bold hover:bg-blue-700 transition-colors shadow-sm disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap">
                             <FolderOpen size={16}/> 불러오기
                           </button>
@@ -1118,7 +1175,7 @@
             const val = Number(value) || 0;
             newItems[idx] = { ...newItems[idx], [field]: val };
             if (field === 'qty' || field === 'unitPrice') {
-              newItems[idx].total = newItems[idx].qty * newItems[idx].unitPrice;
+              newItems[idx].total = Math.round(newItems[idx].qty * newItems[idx].unitPrice);
             }
           }
           return newItems;
@@ -1133,12 +1190,14 @@
         setItems(prev => prev.filter((_, i) => i !== idx));
       };
 
-      const totalSupply = items.reduce((sum, item) => sum + (item.total || 0), 0);
-      const vat = Math.round(totalSupply * 0.1);
-      const total = totalSupply + vat;
-
+      const [adjustment, setAdjustment] = useState(originalAdjustment(company));
+      const [fixedVat, setFixedVat] = useState(comparable(company) && company.vat !== Math.round(company.totalSupply * 0.1) ? company.vat : null);
+      const updated = calculateEdit(company, items, adjustment, fixedVat);
+      const {totalSupply, vat, total} = updated;
       const handleSaveClick = () => {
-        onSave({ ...company, items, totalSupply, vat, total });
+        if (!comparable(updated)) return alert('공급가액은 0원보다 커야 합니다. 금액을 원 단위로 확인해 주세요.');
+        if (company._analysisError) updated.summary = '수동 입력 견적';
+        onSave(updated);
       };
 
       return (
@@ -1196,10 +1255,21 @@
                 <Plus size={16}/> 품목 추가하기
               </button>
             </div>
+            <div className="px-6 pb-5 flex flex-wrap items-center gap-4 text-sm">
+              <label>품목 합계 조정액 (할인 등)
+                <input type="number" value={adjustment} onChange={e => setAdjustment(Number(e.target.value))}
+                  className="ml-2 w-36 border rounded-lg p-2 text-right"/> 원
+              </label>
+              <label><input type="checkbox" checked={fixedVat === null} onChange={e => setFixedVat(e.target.checked ? null : vat)}/> 부가세 10% 자동 계산</label>
+              {fixedVat !== null && <label>부가세 직접 입력
+                <input type="number" min="0" value={fixedVat} onChange={e => setFixedVat(Number(e.target.value))}
+                  className="ml-2 w-32 border rounded-lg p-2 text-right"/> 원
+              </label>}
+            </div>
             <div className="bg-slate-900 p-6 md:p-8 text-white flex flex-col md:flex-row justify-end items-end md:items-center gap-6">
               <div className="text-right text-slate-400 text-sm font-medium">
                 <p className="mb-1">공급가액: ₩ {new Intl.NumberFormat('ko-KR').format(totalSupply)}</p>
-                <p>부가세(10%): ₩ {new Intl.NumberFormat('ko-KR').format(vat)}</p>
+                <p>부가세{fixedVat === null ? "(10%)" : "(직접 입력)"}: ₩ {new Intl.NumberFormat('ko-KR').format(vat)}</p>
               </div>
               <div className="text-right">
                 <p className="text-slate-400 text-sm font-bold mb-1">총 합계 (VAT 포함)</p>
